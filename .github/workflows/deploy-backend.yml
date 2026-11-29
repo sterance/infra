@@ -1,5 +1,9 @@
 # Reusable: build a backend image, push to GHCR, deploy it to a named target at <repo>-backend.<DOMAIN>.
 #
+# The build is build-image.yml. A caller whose CI already built and pushed the image (with build-image.yml,
+# see there) passes it as `image` and the deploy skips the build; if that image lacks the target's platform
+# it's built again for it, with a warning.
+#
 # Targets are registered with bin/register-target and stored at kv/shared/targets/<name>:
 #   mode=public  host, known_hosts, platform              → SSH straight to the server, app on public :443
 #   mode=tunnel  tunnel_id, ssh_host, known_hosts, platform → SSH through the Cloudflare Tunnel (Access
@@ -20,6 +24,8 @@ on:
       port:       { type: string, default: "8080" }       # port the app listens on ($PORT)
       dockerfile: { type: string, default: "Dockerfile" } # path from the repo root
       context:    { type: string, default: "." }          # docker build context
+      build_target: { type: string, default: "" }         # Dockerfile stage to build; "" = the last one
+      image:     { type: string, default: "" }           # a pushed image to deploy instead of building one
       data_dir:   { type: string, default: "" }           # container path to persist, e.g. /app/data
       subdomain:  { type: string, default: "" }           # default: <repo>-backend
       health_path:    { type: string, default: "" }   # e.g. /api/health, must return 2xx; "" = container-state checks only
@@ -38,10 +44,12 @@ concurrency:
 jobs:
   plan:
     runs-on: ubuntu-latest
-    permissions: { id-token: write }
+    # packages: read lets it check a pre-built image in a private GHCR repository
+    permissions: { id-token: write, packages: read }
     outputs:
       mode:     ${{ steps.target.outputs.mode }}
       platform: ${{ steps.target.outputs.platform }}
+      build:    ${{ steps.image.outputs.build || 'true' }}
     steps:
       # Log in only: values vault-action reads are masked, and GitHub drops masked job outputs
       - name: OpenBao login
@@ -69,40 +77,60 @@ jobs:
           echo "platform=$PLATFORM" >> "$GITHUB_OUTPUT"
           echo "Target $TARGET: $MODE, $PLATFORM"
 
+      # A pre-built image is used as is when it has the target's platform (an index lists each platform;
+      # a single-platform image says it in its config). Otherwise the build job makes one that does.
+      - name: Check the pre-built image
+        id: image
+        if: inputs.image != ''
+        env:
+          IMAGE: ${{ inputs.image }}
+          PLATFORM: ${{ steps.target.outputs.platform }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$IMAGE" == ghcr.io/* ]]; then
+            echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null
+          fi
+          RAW=$(docker buildx imagetools inspect --raw "$IMAGE") \
+            || { echo "::error::Can't read $IMAGE: was it pushed, and can this repository read it?"; exit 1; }
+          if jq -e '.manifests' <<<"$RAW" >/dev/null; then
+            HAVE=$(jq -r '[.manifests[].platform | select(. != null and .os != "unknown")
+                           | "\(.os)/\(.architecture)\(if .variant then "/" + .variant else "" end)"] | join(",")' <<<"$RAW")
+          else
+            HAVE=$(docker buildx imagetools inspect "$IMAGE" --format '{{json .Image}}' | jq -r '"\(.os)/\(.architecture)"')
+          fi
+          # linux/arm64 matches linux/arm64/v8
+          if tr ',' '\n' <<<"$HAVE" | grep -qxE "$PLATFORM(/.*)?"; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "Deploying the pre-built $IMAGE ($HAVE)"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::$IMAGE is built for ${HAVE:-an unknown platform}, not $PLATFORM; building it again for $PLATFORM. Build it for $PLATFORM in CI to skip this."
+          fi
+
   build:
     needs: plan
-    # arm64 images build natively on GitHub's ARM runners for public repos; private repos use QEMU emulation
-    runs-on: ${{ (needs.plan.outputs.platform == 'linux/arm64' && !github.event.repository.private) && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    if: needs.plan.outputs.build == 'true'
+    uses: $/.github/workflows/build-image.yml
     permissions: { contents: read, packages: write }
-    outputs:
-      image: ${{ steps.img.outputs.image }}
-    steps:
-      - uses: actions/checkout@v4
-      - id: img
-        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
-        with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ github.token }}" }
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          push: true
-          context: ${{ inputs.context }}
-          file: ${{ inputs.dockerfile }}
-          platforms: ${{ needs.plan.outputs.platform }}
-          tags: ${{ steps.img.outputs.image }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+    with:
+      dockerfile: ${{ inputs.dockerfile }}
+      context: ${{ inputs.context }}
+      target: ${{ inputs.build_target }}
+      platform: ${{ needs.plan.outputs.platform }}
+      push: true
 
   deploy:
     needs: [plan, build]
+    # build is skipped when a pre-built image is deployed
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions: { contents: read, id-token: write }
     env:
       BAO_ADDR: ${{ inputs.bao_addr }}
       MODE: ${{ needs.plan.outputs.mode }}
       PORT: ${{ inputs.port }}
-      IMAGE: ${{ needs.build.outputs.image }}
+      IMAGE: ${{ needs.build.outputs.image || inputs.image }}
     steps:
       - name: OpenBao login + shared secrets
         uses: hashicorp/vault-action@4c06c5ccf5c0761b6029f56cfb1dcf5565918a3b # v3.4.0
@@ -222,6 +250,12 @@ jobs:
             echo "  IdentitiesOnly yes"
             echo "  UserKnownHostsFile $HOME/.ssh/known_hosts"
             echo "  StrictHostKeyChecking yes"
+            # One connection for every ssh below: each new one costs seconds (and a new cloudflared Access
+            # session for tunnel targets). Closed when this step exits.
+            echo "  ControlMaster auto"
+            echo "  ControlPath $HOME/.ssh/cm-%C"
+            echo "  ControlPersist 30m"
+            echo "  ServerAliveInterval 15"
           } > "$SSHCFG"
           if [ "$MODE" = tunnel ]; then
             # SSH rides the Cloudflare Tunnel; Access lets it through only with the service token
@@ -243,6 +277,7 @@ jobs:
           fi
           chmod 600 "$SSHCFG"
           ssh() { command ssh -F "$SSHCFG" "$@"; }
+          trap 'command ssh -F "$SSHCFG" -O exit target 2>/dev/null || true' EXIT
 
           # Each run stages its files and the deploy script in its own directory, <apps_dir>/<repo>/.deploys/<run>.
           # The script runs detached from SSH (setsid + nohup, output to a file) and this job only follows its
@@ -511,4 +546,6 @@ jobs:
 
       - name: Clean up
         if: always()
-        run: rm -rf "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/deploy.log" ~/.ssh/deploy ~/.ssh/deploy.pub ~/.ssh/deploy-cert.pub ~/.ssh/deploy_config
+        run: |
+          if [ -f ~/.ssh/deploy_config ]; then ssh -F ~/.ssh/deploy_config -O exit target 2>/dev/null || true; fi
+          rm -rf "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/deploy.log" ~/.ssh/deploy ~/.ssh/deploy.pub ~/.ssh/deploy-cert.pub ~/.ssh/deploy_config

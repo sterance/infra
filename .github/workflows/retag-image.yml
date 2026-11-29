@@ -1,0 +1,41 @@
+# Reusable: add a tag (default `latest`) to images that are already pushed, without rebuilding or pulling
+# them. For moving `latest` only once an image has passed something: the repo's checks, or a healthy deploy.
+#
+#   latest:
+#     needs: [test, docker]
+#     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+#     uses: <owner>/infra/.github/workflows/retag-image.yml@main
+#     permissions: { packages: write }
+#     with: { images: "${{ needs.docker.outputs.image }}" }       # or fromJSON(needs.docker.outputs.images).<stage>
+name: retag-image
+on:
+  workflow_call:
+    inputs:
+      images: { type: string, required: true }    # ghcr.io <repository>:<tag> refs, space or newline-separated
+      tag:    { type: string, default: "latest" } # the tag to point at each of them
+
+# No permissions block on purpose: the job gets the caller's, which must include `packages: write`.
+jobs:
+  retag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ github.token }}" }
+
+      # imagetools copies the manifest (every platform, and its attestations) under the new tag
+      - name: Tag
+        env:
+          IMAGES: ${{ inputs.images }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]] || { echo "::error::Bad tag '$TAG'"; exit 1; }
+          n=0
+          for REF in $IMAGES; do
+            [[ "$REF" =~ ^ghcr\.io/[a-z0-9._/-]+:[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] \
+              || { echo "::error::'$REF' isn't a ghcr.io <repository>:<tag>"; exit 1; }
+            docker buildx imagetools create --tag "${REF%:*}:$TAG" "$REF"
+            echo "${REF%:*}:$TAG → $REF" | tee -a "$GITHUB_STEP_SUMMARY"
+            n=$((n + 1))
+          done
+          (( n > 0 )) || { echo "::error::No images given"; exit 1; }

@@ -1,0 +1,262 @@
+# Reusable: build Docker images (any stack, any Dockerfile, one or more platforms) with a layer cache that
+# survives between runs, and optionally push them to GHCR.
+#
+# deploy-backend.yml calls it to build what it deploys. An app repo's CI can call it too, to prove its
+# images build on PRs and, on pushes to main, to build and push them once and hand the deployed one to
+# deploy-backend.yml's `image` input, so the deploy doesn't build it a second time:
+#
+#   docker:
+#     uses: <owner>/infra/.github/workflows/build-image.yml@main
+#     permissions: { contents: read, packages: write }    # packages: write only matters when pushing
+#     with:
+#       dockerfile: server/Dockerfile
+#       push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+#   deploy:
+#     needs: [test, docker]
+#     uses: ./.github/workflows/deploy.yml
+#     with: { image: "${{ needs.docker.outputs.image }}" }
+#
+# Platforms: `platform` takes one (linux/amd64, the default) or a comma-separated list, e.g.
+# linux/amd64,linux/arm64. Each platform builds on its own runner, in parallel: natively where GitHub has
+# one (amd64 always; arm64 for public repos), under QEMU emulation otherwise (much slower, especially for
+# compiled languages). With several platforms each is pushed by digest and a last job joins them into one
+# multi-platform image per tag, so `docker pull` picks the right one on any machine.
+#
+# A repo with several images has two layouts:
+#
+# - Separate Dockerfiles (images that share little): call this workflow once per Dockerfile. The calls run
+#   as parallel jobs, each with its own cache.
+#
+# - One Dockerfile with a stage per image (images that share expensive stages, e.g. one Rust workspace's
+#   compiled dependencies): build one image as `target` and list the others in `extra_targets`, one per line,
+#   as `stage` or `stage=repository`. They're built in the same job as `target` (per platform), so every
+#   stage they share comes from that job's builder instead of being built again. They're still separate
+#   images, pushed (with `push`) to their own repositories: by default <image>-<stage>, e.g.
+#   ghcr.io/me/app-client. Only `target`'s layers are saved to the cache between runs, so keep the extra
+#   stages' own work cheap (a COPY, a package install) and the shared work in stages `target` uses.
+#
+# Images are tagged with the commit (`tag`). To move a tag such as `latest` once checks pass, use
+# retag-image.yml with this workflow's `image`/`images` outputs.
+#
+# Each Dockerfile (+ target) and platform gets its own cache scope, so builds don't overwrite each other's
+# cache. The cache only helps with layers that don't change on every commit: put the slow, rarely-changing
+# work (installing dependencies, compiling them) in its own layer before copying the source. Examples:
+# `npm ci` after copying only package*.json; cargo-chef for Rust; `go mod download` after go.mod.
+name: build-image
+on:
+  workflow_call:
+    inputs:
+      dockerfile: { type: string, default: "Dockerfile" }   # path from the repo root
+      context:    { type: string, default: "." }            # docker build context
+      target:     { type: string, default: "" }             # stage to build; "" = the last one
+      extra_targets: { type: string, default: "" }          # more images from this Dockerfile: `stage` or `stage=repository`, one per line
+      platform:   { type: string, default: "linux/amd64" }  # one platform, or a comma-separated list
+      build_args: { type: string, default: "" }             # newline-separated KEY=value
+      push:       { type: boolean, default: false }         # false = build only (checks they build, fills the cache)
+      image:      { type: string, default: "" }             # ghcr.io repository for `target`; default ghcr.io/<owner>/<repo>
+      tag:        { type: string, default: "" }             # default: the commit's first 12 characters
+      cache_scope: { type: string, default: "" }            # default: from dockerfile and target (the platform is added)
+      cache_write: { type: boolean, default: true }         # false = only read the cache (e.g. on PRs)
+    outputs:
+      image:  { description: "target's <repository>:<tag> (pushed only if push was true)", value: "${{ jobs.setup.outputs.image }}" }
+      images: { description: 'Every image as JSON, {"<stage>": "<repository>:<tag>"}; target is under its stage name, or "default"', value: "${{ jobs.setup.outputs.images }}" }
+
+# No permissions blocks on purpose: the jobs get the caller's. Pushing needs `packages: write` from the caller.
+jobs:
+  # Names, and one build job per platform on a runner that can build it
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      image:      ${{ steps.names.outputs.image }}
+      images:     ${{ steps.names.outputs.images }}
+      repository: ${{ steps.names.outputs.repository }}
+      extras:     ${{ steps.names.outputs.extras }}
+      scope:      ${{ steps.names.outputs.scope }}
+      matrix:     ${{ steps.names.outputs.matrix }}
+      multi:      ${{ steps.names.outputs.multi }}
+    steps:
+      - name: Names and platforms
+        id: names
+        env:
+          IMAGE: ${{ inputs.image }}
+          TAG: ${{ inputs.tag }}
+          SCOPE: ${{ inputs.cache_scope }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          TARGET: ${{ inputs.target }}
+          EXTRA: ${{ inputs.extra_targets }}
+          PLATFORMS: ${{ inputs.platform }}
+          PUSH: ${{ inputs.push }}
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          set -euo pipefail
+          REPOSITORY="${IMAGE:-ghcr.io/${GITHUB_REPOSITORY,,}}"
+          TAG="${TAG:-${GITHUB_SHA::12}}"
+          ghcr_only() {
+            if [ "$PUSH" = true ] && [[ "$1" != ghcr.io/* ]]; then
+              echo "::error::Images are pushed with this repository's token, so they must be on ghcr.io (got '$1')"; exit 1
+            fi
+          }
+          ghcr_only "$REPOSITORY"
+          # One cache per Dockerfile + target (+ platform, added by the build job)
+          if [ -z "$SCOPE" ]; then
+            SCOPE=$(printf '%s' "${DOCKERFILE#./}${TARGET:+-$TARGET}" | tr -c 'A-Za-z0-9._-' '-' | sed -E 's/-+/-/g; s/^-|-$//g')
+          fi
+          MAIN="${TARGET:-default}"
+          IMAGES=$(jq -cn --arg k "$MAIN" --arg v "$REPOSITORY:$TAG" '{($k): $v}')
+          # Extra targets: "stage" or "stage=repository", one per line (spaces also separate them)
+          EXTRAS=""
+          for e in $EXTRA; do
+            STAGE=${e%%=*}; REPO=${e#*=}
+            [ "$REPO" != "$e" ] || REPO="$REPOSITORY-$STAGE"
+            [[ "$STAGE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "::error::Bad stage name '$STAGE' in extra_targets"; exit 1; }
+            [ "$STAGE" != "$MAIN" ] || { echo "::error::'$STAGE' is both target and an extra target"; exit 1; }
+            REPO=${REPO,,}; ghcr_only "$REPO"
+            EXTRAS+="$STAGE $REPO:$TAG"$'\n'
+            IMAGES=$(jq -c --arg k "$STAGE" --arg v "$REPO:$TAG" '. + {($k): $v}' <<<"$IMAGES")
+          done
+          # A runner per platform: native when GitHub has one (arm64 runners are for public repos), else QEMU
+          MATRIX='[]'
+          for P in ${PLATFORMS//,/ }; do
+            [[ "$P" =~ ^[a-z0-9]+/[a-z0-9]+(/[a-z0-9]+)?$ ]] || { echo "::error::Bad platform '$P'"; exit 1; }
+            case "$P" in
+              linux/amd64) RUNNER=ubuntu-latest; QEMU=false ;;
+              linux/arm64*) if [ "$PRIVATE" = true ]; then RUNNER=ubuntu-latest; QEMU=true; else RUNNER=ubuntu-24.04-arm; QEMU=false; fi ;;
+              *) RUNNER=ubuntu-latest; QEMU=true ;;
+            esac
+            ARCH=$(printf '%s' "${P#*/}" | tr '/' '-')
+            MATRIX=$(jq -c --arg p "$P" --arg a "$ARCH" --arg r "$RUNNER" --argjson q "$QEMU" \
+                       '. + [{platform: $p, arch: $a, runner: $r, qemu: $q}]' <<<"$MATRIX")
+          done
+          [ "$(jq length <<<"$MATRIX")" -gt 0 ] || { echo "::error::No platform given"; exit 1; }
+          MULTI=$([ "$(jq length <<<"$MATRIX")" -gt 1 ] && echo true || echo false)
+          {
+            echo "image=$REPOSITORY:$TAG"; echo "images=$IMAGES"; echo "repository=$REPOSITORY"
+            echo "scope=$SCOPE"; echo "matrix=$(jq -c '{include: .}' <<<"$MATRIX")"; echo "multi=$MULTI"
+            echo "extras<<__EOF__"; printf '%s' "$EXTRAS"; echo "__EOF__"
+          } >> "$GITHUB_OUTPUT"
+          echo "Images $IMAGES; platforms $(jq -c 'map(.platform + " on " + .runner)' <<<"$MATRIX"); cache scope $SCOPE"
+
+  build:
+    needs: setup
+    strategy:
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      MULTI: ${{ needs.setup.outputs.multi }}
+      PUSH: ${{ inputs.push }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+
+      - if: matrix.qemu
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+
+      # GitHub-hosted runners are thrown away after the job, so removing the builder only costs time
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          cleanup: ${{ runner.environment != 'github-hosted' }}
+
+      - if: inputs.push
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ github.token }}" }
+
+      # One platform: pushed under its tag. Several: each pushed by digest, and the merge job tags them.
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          target: ${{ inputs.target }}
+          platforms: ${{ matrix.platform }}
+          build-args: ${{ inputs.build_args }}
+          push: ${{ inputs.push && needs.setup.outputs.multi != 'true' }}
+          tags: ${{ needs.setup.outputs.multi != 'true' && needs.setup.outputs.image || '' }}
+          outputs: ${{ (inputs.push && needs.setup.outputs.multi == 'true') && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', needs.setup.outputs.repository) || '' }}
+          cache-from: type=gha,scope=${{ needs.setup.outputs.scope }}-${{ matrix.arch }}
+          # A failed cache upload shouldn't fail a build that worked
+          cache-to: ${{ inputs.cache_write && format('type=gha,mode=max,scope={0}-{1},ignore-error=true', needs.setup.outputs.scope, matrix.arch) || '' }}
+
+      # Same builder as above, so the stages these share with `target` are already built
+      - name: Extra targets
+        if: inputs.extra_targets != ''
+        env:
+          EXTRAS: ${{ needs.setup.outputs.extras }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          CONTEXT: ${{ inputs.context }}
+          PLATFORM: ${{ matrix.platform }}
+          BUILD_ARGS: ${{ inputs.build_args }}
+        run: |
+          set -euo pipefail
+          args=()
+          while IFS= read -r a; do if [ -n "$a" ]; then args+=(--build-arg "$a"); fi; done <<<"$BUILD_ARGS"
+          mkdir -p "$RUNNER_TEMP/digests"
+          while read -r STAGE REF; do
+            [ -n "$STAGE" ] || continue
+            out=()
+            if [ "$PUSH" = true ] && [ "$MULTI" = true ]; then
+              out=(--output "type=image,name=${REF%:*},push-by-digest=true,name-canonical=true,push=true"
+                   --metadata-file "$RUNNER_TEMP/meta-$STAGE.json")
+            elif [ "$PUSH" = true ]; then
+              out=(--tag "$REF" --push)
+            fi
+            echo "::group::$STAGE → $REF ($PLATFORM)"
+            docker buildx build --file "$DOCKERFILE" --target "$STAGE" --platform "$PLATFORM" "${args[@]}" "${out[@]}" "$CONTEXT"
+            echo "::endgroup::"
+            if [ -f "$RUNNER_TEMP/meta-$STAGE.json" ]; then
+              mkdir -p "$RUNNER_TEMP/digests/$STAGE"
+              D=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/meta-$STAGE.json")
+              touch "$RUNNER_TEMP/digests/$STAGE/${D#sha256:}"
+            fi
+          done <<<"$EXTRAS"
+
+      - name: Record digests
+        if: inputs.push && needs.setup.outputs.multi == 'true'
+        env:
+          MAIN: ${{ inputs.target || 'default' }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests/$MAIN"
+          touch "$RUNNER_TEMP/digests/$MAIN/${DIGEST#sha256:}"
+
+      - if: inputs.push && needs.setup.outputs.multi == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: build-image-digests-${{ needs.setup.outputs.scope }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  # Several platforms: one multi-platform image per tag, from each platform's digest
+  merge:
+    needs: [setup, build]
+    if: inputs.push && needs.setup.outputs.multi == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: build-image-digests-${{ needs.setup.outputs.scope }}-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ github.token }}" }
+
+      - name: Join the platforms
+        env:
+          IMAGES: ${{ needs.setup.outputs.images }}
+          PLATFORMS: ${{ inputs.platform }}
+        run: |
+          set -euo pipefail
+          WANT=$(tr ',' ' ' <<<"$PLATFORMS" | wc -w)
+          jq -r 'to_entries[] | "\(.key) \(.value)"' <<<"$IMAGES" | while read -r STAGE REF; do
+            mapfile -t DIGESTS < <(ls "$RUNNER_TEMP/digests/$STAGE")
+            [ "${#DIGESTS[@]}" -eq "$WANT" ] \
+              || { echo "::error::$STAGE has ${#DIGESTS[@]} platform builds, expected $WANT"; exit 1; }
+            SOURCES=()
+            for D in "${DIGESTS[@]}"; do SOURCES+=("${REF%:*}@sha256:$D"); done
+            docker buildx imagetools create --tag "$REF" "${SOURCES[@]}"
+            docker buildx imagetools inspect "$REF" --format '{{json .Manifest}}' \
+              | jq -r --arg r "$REF" '"\($r): " + ([.manifests[].platform | select(.os != "unknown") | "\(.os)/\(.architecture)"] | join(", "))' \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+          done

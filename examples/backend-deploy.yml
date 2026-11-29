@@ -16,3 +16,4 @@ jobs:
       #                                     # default "" = container-state checks only (recommended to set)
       # health_timeout: "90"                # seconds to wait for the new container to be healthy
       # health_stable: "10"                 # seconds it must stay up with no restarts
+      # image: ""                           # with --gate-on-ci: the image CI built with build-image.yml

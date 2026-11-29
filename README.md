@@ -25,7 +25,7 @@ run `bootstrap.sh`.
 | `config.env.example` | Copy to `config.env` (git-ignored): domain, GitHub owner, versions, paths |
 | `bootstrap.sh` | Sets up or rebuilds a server by role: `bao`, `apps` (and optionally `runner`) |
 | `stack/templates/` | Compose, OpenBao, Caddy and snapshot templates that `bootstrap.sh` renders |
-| `.github/workflows/` | Reusable `deploy-pages.yml`, `deploy-backend.yml` and `dependency-updates.yml` that app repos call |
+| `.github/workflows/` | Reusable `deploy-pages.yml`, `deploy-backend.yml`, `build-image.yml`, `retag-image.yml` and `dependency-updates.yml` that app repos call |
 | `pins.env` | Versions infra pins (cloudflared + its SHA-256, the health-check probe image), kept current by its own weekly dependency check |
 | `updates/` | The dependency update engine, its shared schedule (`defaults.yml`) and its [README](updates/README.md) |
 | `bin/bao-configure` | Applies the OpenBao config: engines, SSH CA, policies, JWT auth, your login |
@@ -190,12 +190,57 @@ repo variables, and commits `.github/workflows/deploy.yml` (or opens a PR).
   only binds `repository_owner` and `ref`, so the extra level of nesting (`ci.yml` → `deploy.yml` →
   `deploy-backend.yml`) authenticates the same way. Pass `--gate-on-ci` on every re-run, or the trigger
   reverts to push.
+- **Building a backend image once**: with `--gate-on-ci`, a backend's CI can build its image with the
+  reusable `build-image.yml` (on PRs it only checks the image builds; on `main` it also pushes it) and pass
+  it to `deploy.yml`, which deploys that image instead of building it again. The script prints both jobs.
+  The deploy checks the image has the target's platform and rebuilds it for that platform if it hasn't.
+  [Fast image builds](#fast-image-builds) covers the cache.
 - **Dependency updates**: `--updates` (with `--frontend`/`--backend`, or alone for a repo that doesn't
   deploy) adds the weekly dependency check: Dependabot plus infra's own checks of what the repo describes in
   `.github/updates.yml`, as PRs opened by a GitHub App whose key lives in OpenBao. No per-repo secrets.
   One-time setup and the config format: [updates/README.md](updates/README.md).
 - **Moving a backend** to another target is `gh variable set DEPLOY_TARGET -R owner/repo --body home`
   and a re-run; then `docker compose down` in `/opt/apps/<repo>` on the old server.
+
+### Fast image builds
+
+`build-image.yml` (which `deploy-backend.yml` also uses) builds on a native runner when there is one, sets up
+QEMU only for other platforms, and keeps BuildKit's layer cache in the GitHub Actions cache, one cache per
+Dockerfile and target (`cache_scope` overrides it). The cache only skips layers whose inputs haven't changed,
+so a Dockerfile that copies the whole source before installing or compiling dependencies redoes all of that
+on every commit. Put the slow, rarely-changing work in its own layer first:
+
+| Stack | Dependency layer, before `COPY` of the source |
+| --- | --- |
+| Node | `COPY package.json package-lock.json ./` then `RUN npm ci` |
+| Rust | [cargo-chef](https://github.com/LukeMathWalker/cargo-chef): `cargo chef prepare` in one stage, `cargo chef cook --release --locked` in the next (the lockfile must be in the build context, not in `.dockerignore`) |
+| Python | `COPY requirements.txt ./` (or `pyproject.toml` + lockfile) then `RUN pip install -r requirements.txt` |
+| Go | `COPY go.mod go.sum ./` then `RUN go mod download` |
+
+A repo with several images (say a server and a client) can lay them out either way:
+
+- **Separate Dockerfiles**, for images that share little: call `build-image.yml` once per Dockerfile. The
+  calls run as parallel jobs, each with its own cache.
+- **One Dockerfile with a stage per image**, for images that share slow stages (one Rust workspace's compiled
+  dependencies, say): build one image as `target` and list the others in `extra_targets` (`stage` or
+  `stage=repository`, one per line). They build in the same job and reuse its stages, so the shared work
+  happens once, and they're still separate images: each is pushed to its own repository, by default
+  `<image>-<stage>` (e.g. `ghcr.io/me/app-client`). `deploy-backend.yml` takes the stage to deploy as
+  `build_target` (`onboard-repo.sh --build-target`).
+
+`platform` takes a comma-separated list (e.g. `linux/amd64,linux/arm64`) for multi-platform images: each
+platform builds on its own runner in parallel, natively where GitHub has one (arm64 runners are free for public
+repos; private repos fall back to QEMU emulation, which is many times slower for compiled languages), and a last
+job joins them so `docker pull` picks the right one on any machine. `deploy-backend.yml` builds only the
+target's platform, and deploys a multi-platform image from CI as long as it includes that platform.
+
+Either way images are tagged with the commit. `retag-image.yml` adds a tag such as `latest` to pushed images
+without rebuilding them, so `latest` can move only once an image has passed the checks or a healthy deploy.
+Check a new image's package visibility on GitHub after its first push (it can start out private), and make it
+public if others should pull it without logging in.
+
+All caches share the repository's 10 GB Actions cache, which evicts the least recently used. A repo with many
+large images can pass `cache_write: false` on PRs so only `main` writes.
 
 ### Backend health checks and rollback
 

@@ -38,6 +38,7 @@ Options
     --port N              Container port (default 8080)
     --dockerfile PATH     Dockerfile path from the repo root (default Dockerfile)
     --context DIR         Docker build context (default .)
+    --build-target STAGE  Dockerfile stage to deploy (default: the last one)
     --data-dir PATH       Container path to persist across deploys, e.g. /app/data
     --health-path PATH    HTTP path that must return 2xx before a deploy counts, e.g. /api/health
                           (recommended; without it only container state is checked)
@@ -59,7 +60,7 @@ EOF
 
 REPO_ARG="" ; KIND="" ; TARGET="" ; SUBDOMAIN="" ; OUTPUT_DIR="" ; BUILD_CMD=""
 NODE_VERSION="" ; PORT="" ; DEV_ENV="" ; PROD_ENV="" ; USE_PR=0 ; DRY=0 ; YES=0 ; T_MODE=""
-DOCKERFILE="" ; CONTEXT="" ; DATA_DIR="" ; GATE_ON_CI=0 ; UPDATES=0
+DOCKERFILE="" ; CONTEXT="" ; BUILD_TARGET="" ; DATA_DIR="" ; GATE_ON_CI=0 ; UPDATES=0
 HEALTH_PATH="" ; HEALTH_TIMEOUT="" ; HEALTH_STABLE=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -73,6 +74,7 @@ while [[ $# -gt 0 ]]; do
     --port) PORT="$2"; shift ;;
     --dockerfile) DOCKERFILE="$2"; shift ;;
     --context) CONTEXT="$2"; shift ;;
+    --build-target) BUILD_TARGET="$2"; shift ;;
     --data-dir) DATA_DIR="$2"; shift ;;
     --health-path) HEALTH_PATH="$2"; shift ;;
     --health-timeout) HEALTH_TIMEOUT="$2"; shift ;;
@@ -162,8 +164,8 @@ if [[ "$KIND" == backend ]]; then
   [[ -z "$HEALTH_STABLE"  || "$HEALTH_STABLE"  =~ ^[0-9]+$ ]] || die "--health-stable must be whole seconds"
   (( ${HEALTH_TIMEOUT:-90} > ${HEALTH_STABLE:-10} )) || die "--health-timeout must be longer than --health-stable"
 elif [[ "$KIND" == frontend ]]; then
-  [[ -z "$TARGET$PORT$DOCKERFILE$CONTEXT$DATA_DIR$HEALTH_PATH$HEALTH_TIMEOUT$HEALTH_STABLE" ]] \
-    || die "--target/--port/--dockerfile/--context/--data-dir/--health-* are backend-only"
+  [[ -z "$TARGET$PORT$DOCKERFILE$CONTEXT$BUILD_TARGET$DATA_DIR$HEALTH_PATH$HEALTH_TIMEOUT$HEALTH_STABLE" ]] \
+    || die "--target/--port/--dockerfile/--context/--build-target/--data-dir/--health-* are backend-only"
 fi
 [[ -z "$PROD_ENV" || -f "$PROD_ENV" ]] || die "Not a file: $PROD_ENV"
 [[ -z "$DEV_ENV"  || -f "$DEV_ENV"  ]] || die "Not a file: $DEV_ENV"
@@ -290,6 +292,7 @@ else
   [[ -n "$PORT"       ]] && WITH+=("port: \"$PORT\"")
   [[ -n "$DOCKERFILE" ]] && WITH+=("dockerfile: \"$DOCKERFILE\"")
   [[ -n "$CONTEXT"    ]] && WITH+=("context: \"$CONTEXT\"")
+  [[ -n "$BUILD_TARGET" ]] && WITH+=("build_target: \"$BUILD_TARGET\"")
   [[ -n "$DATA_DIR"   ]] && WITH+=("data_dir: \"$DATA_DIR\"")
   [[ -n "$SUBDOMAIN"  ]] && WITH+=("subdomain: \"$SUBDOMAIN\"")
   [[ -n "$HEALTH_PATH"    ]] && WITH+=("health_path: \"$HEALTH_PATH\"")
@@ -298,7 +301,17 @@ else
   JOB=backend; WF=deploy-backend.yml; PERMS="{ contents: read, packages: write, id-token: write }"
 fi
 
-if (( GATE_ON_CI )); then
+if (( GATE_ON_CI )) && [[ "$KIND" == backend ]]; then
+  # The CI can build and push the image once (build-image.yml) and pass it in; a manual run builds it
+  TRIGGER="# Pushes to main reach this through ci.yml's deploy job, after CI passes, with the image
+# CI built. A manual run builds the image and deploys straight away, without waiting for CI.
+on:
+  workflow_call:
+    inputs:
+      image: { type: string, default: \"\" }
+  workflow_dispatch:"
+  WITH+=('image: ${{ inputs.image }}')
+elif (( GATE_ON_CI )); then
   TRIGGER="# Pushes to main reach this through ci.yml's deploy job, after CI passes.
 # A manual run deploys straight away, without waiting for CI.
 on:
@@ -330,6 +343,25 @@ CI_SNIPPET="  deploy:
     uses: ./$WF_PATH
     permissions: $PERMS
     secrets: inherit"
+if [[ "$KIND" == backend ]]; then
+  # Build the image once, in CI: checked on PRs, pushed on main and deployed as is
+  CI_SNIPPET="  docker:
+    uses: $INFRA_REPO/.github/workflows/build-image.yml@main
+    permissions: { contents: read, packages: write }
+    with:
+      dockerfile: \"${DOCKERFILE:-Dockerfile}\"
+      context: \"${CONTEXT:-.}\"${BUILD_TARGET:+
+      target: \"$BUILD_TARGET\"}
+      push: \${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+  deploy:
+    needs: [<your check jobs>, docker]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./$WF_PATH
+    with: { image: \"\${{ needs.docker.outputs.image }}\" }
+    permissions: $PERMS
+    secrets: inherit"
+fi
 if (( GATE_ON_CI )); then
   for f in $(gh api "repos/$FULL/contents/.github/workflows?ref=$BRANCH" \
                --jq '.[] | select(.type == "file") | .path' 2>/dev/null || true); do
