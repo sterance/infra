@@ -242,6 +242,56 @@ public if others should pull it without logging in.
 All caches share the repository's 10 GB Actions cache, which evicts the least recently used. A repo with many
 large images can pass `cache_write: false` on PRs so only `main` writes.
 
+**Cache mounts, for when the dependencies do change.** The layer cache is all or nothing: when a lockfile
+changes, the dependency layer runs again from scratch, so bumping one crate recompiles every crate. A
+`RUN --mount=type=cache` directory survives between builds on one machine, and `cache_mounts` makes it survive
+between CI runs too: `build-image.yml` saves those directories in the Actions cache (one copy per scope and
+platform) and puts them back into the builder before the build, with
+[buildkit-cache-dance](https://github.com/reproducible-containers/buildkit-cache-dance). `cache_mounts_key`
+lists the files that decide what that layer does (lockfiles, the Dockerfile, a toolchain pin). While they're
+unchanged the layer cache already has the layer, so nothing is restored and a run pays for one cache lookup; when
+they change, the newest saved copy is restored, the build redoes only what changed, and the result is saved
+under the new key (`deploy-backend.yml` passes both inputs through).
+
+```yaml
+  docker:
+    uses: <owner>/infra/.github/workflows/build-image.yml@main
+    with:
+      cache_mounts: |
+        cargo-target=/cache/target
+      cache_mounts_key: |
+        Cargo.lock
+        **/Cargo.toml
+        Dockerfile
+```
+
+Each line is the mount's `target`, or `id=target` when the Dockerfile gives the mount an `id`. Package-manager
+download caches only need the mount; build output that later stages `COPY` has to end up in the layer, so the
+`RUN` copies it in from the mount, builds, and copies it back:
+
+| Stack | Dependency layer with a cache mount |
+| --- | --- |
+| Node | `RUN --mount=type=cache,target=/root/.npm npm ci` |
+| Python | `RUN --mount=type=cache,target=/root/.cache/pip pip install -r requirements.txt` |
+| Go | `RUN --mount=type=cache,target=/root/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build go build ./...` |
+| Rust (cargo-chef) | `RUN --mount=type=cache,id=cargo-target,target=/cache/target,sharing=locked cp -a /cache/target/. target/ 2>/dev/null; cargo chef cook --release --locked --recipe-path recipe.json && rm -rf /cache/target/* && cp -a target/. /cache/target/` |
+
+Download caches save little (registries are fast from GitHub's runners); compiled output is where it pays: in
+a ~500-crate Rust workspace a bump of one leaf crate recompiles 3 crates instead of all of them. A compiler or
+toolchain upgrade invalidates everything in the mount, so have the `RUN` start empty when the toolchain differs
+from the one that filled it (stamp `rustc -vV` into the mount, say); that also stops the mount growing without
+end, since old versions of dependencies stay in it until it's emptied.
+
+### Build early, gate late
+
+A workflow's total time is its longest chain of `needs`, so only jobs with side effects should wait for the
+checks: compiling, testing and building images and installers start at once and run side by side, and
+publishing (a release, a deploy, moving `latest`) `needs` all of them. A job that builds and also publishes is
+best split in two: the build job, with no `needs`, uploads what it made as an artifact or pushes it under the
+commit's tag; the publish job `needs` the checks and that build, then downloads or retags it. Nothing is built
+twice and nothing unchecked is published. The CI snippet `onboard-repo.sh --gate-on-ci` prints follows this:
+`docker` has no `needs`, `deploy` needs the checks and `docker`.
+
 ### Backend health checks and rollback
 
 `docker compose up -d` returns as soon as the container exists, so on its own a container that crashes on

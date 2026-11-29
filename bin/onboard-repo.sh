@@ -345,7 +345,8 @@ CI_SNIPPET="  deploy:
     secrets: inherit"
 if [[ "$KIND" == backend ]]; then
   # Build the image once, in CI: checked on PRs, pushed on main and deployed as is
-  CI_SNIPPET="  docker:
+  CI_SNIPPET="  # No needs: builds while the checks run. Only side effects (deploy, release, retag) wait for them.
+  docker:
     uses: $INFRA_REPO/.github/workflows/build-image.yml@main
     permissions: { contents: read, packages: write }
     with:

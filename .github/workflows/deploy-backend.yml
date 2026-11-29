@@ -25,6 +25,8 @@ on:
       dockerfile: { type: string, default: "Dockerfile" } # path from the repo root
       context:    { type: string, default: "." }          # docker build context
       build_target: { type: string, default: "" }         # Dockerfile stage to build; "" = the last one
+      cache_mounts:     { type: string, default: "" }     # passed to build-image.yml (see its header)
+      cache_mounts_key: { type: string, default: "" }
       image:     { type: string, default: "" }           # a pushed image to deploy instead of building one
       data_dir:   { type: string, default: "" }           # container path to persist, e.g. /app/data
       subdomain:  { type: string, default: "" }           # default: <repo>-backend
@@ -118,6 +120,8 @@ jobs:
       context: ${{ inputs.context }}
       target: ${{ inputs.build_target }}
       platform: ${{ needs.plan.outputs.platform }}
+      cache_mounts: ${{ inputs.cache_mounts }}
+      cache_mounts_key: ${{ inputs.cache_mounts_key }}
       push: true
 
   deploy:

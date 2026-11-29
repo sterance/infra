@@ -42,6 +42,16 @@
 # cache. The cache only helps with layers that don't change on every commit: put the slow, rarely-changing
 # work (installing dependencies, compiling them) in its own layer before copying the source. Examples:
 # `npm ci` after copying only package*.json; cargo-chef for Rust; `go mod download` after go.mod.
+#
+# Cache mounts (`cache_mounts`, opt-in): when that dependency layer does have to run again (a lockfile
+# changed), the layer cache can't help and it starts from nothing. A `RUN --mount=type=cache` keeps a
+# directory between builds, but GitHub's runners are thrown away after each job, so this workflow saves the
+# mounts listed in `cache_mounts` in the Actions cache and puts them back into the builder before the build.
+# Then a dependency bump only recompiles what changed. They're keyed on the files in `cache_mounts_key`
+# (the lockfiles and whatever else decides what that layer does): when those haven't changed since a saved
+# copy, the layer cache already has the layer, so nothing is restored and it costs one cache lookup. When
+# they have, the newest copy for this scope and platform is restored and, with `cache_write`, the updated
+# one saved under the new key. See the README's "Fast image builds" for Dockerfile examples per stack.
 name: build-image
 on:
   workflow_call:
@@ -57,6 +67,8 @@ on:
       tag:        { type: string, default: "" }             # default: the commit's first 12 characters
       cache_scope: { type: string, default: "" }            # default: from dockerfile and target (the platform is added)
       cache_write: { type: boolean, default: true }         # false = only read the cache (e.g. on PRs)
+      cache_mounts: { type: string, default: "" }           # RUN --mount=type=cache dirs to keep: `target` or `id=target`, one per line
+      cache_mounts_key: { type: string, default: "" }       # globs whose contents key cache_mounts, e.g. lockfiles (required with it)
     outputs:
       image:  { description: "target's <repository>:<tag> (pushed only if push was true)", value: "${{ jobs.setup.outputs.image }}" }
       images: { description: 'Every image as JSON, {"<stage>": "<repository>:<tag>"}; target is under its stage name, or "default"', value: "${{ jobs.setup.outputs.images }}" }
@@ -153,9 +165,80 @@ jobs:
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
 
       # GitHub-hosted runners are thrown away after the job, so removing the builder only costs time
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - id: buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
           cleanup: ${{ runner.environment != 'github-hosted' }}
+
+      # ---- Cache mounts (only with cache_mounts) ----
+      - name: Cache mounts
+        id: mounts
+        if: inputs.cache_mounts != ''
+        env:
+          MOUNTS: ${{ inputs.cache_mounts }}
+          KEYFILES: ${{ inputs.cache_mounts_key }}
+          SCOPE: ${{ needs.setup.outputs.scope }}
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          [ -n "$KEYFILES" ] || { echo "::error::cache_mounts needs cache_mounts_key: the files (e.g. lockfiles) that decide when the mounts' layer runs"; exit 1; }
+          # The key: the mounts and every file the globs match (sorted, so the same files give the same key)
+          shopt -s globstar nullglob
+          FILES=()
+          for f in $KEYFILES; do if [ -f "$f" ]; then FILES+=("$f"); fi; done
+          [ "${#FILES[@]}" -gt 0 ] || { echo "::error::cache_mounts_key matched no files"; exit 1; }
+          HASH=$({ printf '%s\n' "$MOUNTS" "$TARGET"; for f in "${FILES[@]}"; do printf '%s ' "$f"; sha256sum < "$f"; done; } | sha256sum | cut -c1-20)
+          # cache-map for buildkit-cache-dance: one host directory per mount, by the mount's id (default: target)
+          DIR="$RUNNER_TEMP/cache-mounts"
+          MAP='{}'
+          set -f   # targets are paths, not globs
+          for m in $MOUNTS; do
+            ID=${m%%=*}; TGT=${m#*=}
+            [[ "$TGT" == /* ]] || { echo "::error::cache_mounts: '$m' needs an absolute target, as \`target\` or \`id=target\`"; exit 1; }
+            HOST="$DIR/$(printf '%s' "$ID" | tr -c 'A-Za-z0-9._-' '_')"
+            mkdir -p "$HOST"
+            MAP=$(jq -c --arg h "$HOST" --arg t "$TGT" --arg i "$ID" '. + {($h): {target: $t, id: $i}}' <<<"$MAP")
+          done
+          {
+            echo "key=cache-mounts-$SCOPE-$ARCH-$HASH"; echo "prefix=cache-mounts-$SCOPE-$ARCH-"
+            echo "dir=$DIR"; echo "map=$MAP"
+          } >> "$GITHUB_OUTPUT"
+          echo "Cache mounts $MAP, key from: ${FILES[*]}"
+
+      # Same key as a saved copy: nothing that layer uses has changed, so the layer cache has it already
+      - name: Look up the cache mounts
+        id: mounts-saved
+        if: steps.mounts.outputs.key
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.mounts.outputs.dir }}
+          key: ${{ steps.mounts.outputs.key }}
+          lookup-only: true
+
+      # Otherwise restore the newest copy, and save the new one after the job (cache_write only)
+      - if: steps.mounts.outputs.key && steps.mounts-saved.outputs.cache-hit != 'true' && inputs.cache_write
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.mounts.outputs.dir }}
+          key: ${{ steps.mounts.outputs.key }}
+          restore-keys: ${{ steps.mounts.outputs.prefix }}
+
+      - if: steps.mounts.outputs.key && steps.mounts-saved.outputs.cache-hit != 'true' && !inputs.cache_write
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.mounts.outputs.dir }}
+          key: ${{ steps.mounts.outputs.key }}
+          restore-keys: ${{ steps.mounts.outputs.prefix }}
+
+      # Copies the directories into the builder's cache mounts now, and (its post step, which runs before the
+      # cache save above) back out after the build
+      - if: steps.mounts.outputs.key && steps.mounts-saved.outputs.cache-hit != 'true'
+        uses: reproducible-containers/buildkit-cache-dance@5422eac04292c961a382e0f584ea0f03ad9da723 # v3.4.0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          cache-map: ${{ steps.mounts.outputs.map }}
+          skip-extraction: ${{ !inputs.cache_write }}
 
       - if: inputs.push
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
