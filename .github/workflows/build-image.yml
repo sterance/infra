@@ -137,6 +137,7 @@ jobs:
           echo "Images $IMAGES; platforms $(jq -c 'map(.platform + " on " + .runner)' <<<"$MATRIX"); cache scope $SCOPE"
 
   build:
+    name: build (${{ matrix.platform }})
     needs: setup
     strategy:
       matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
