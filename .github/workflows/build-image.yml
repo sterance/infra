@@ -162,7 +162,7 @@ jobs:
         with: { persist-credentials: false }
 
       - if: matrix.qemu
-        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       # GitHub-hosted runners are thrown away after the job, so removing the builder only costs time
       - id: buildx
