@@ -14,6 +14,9 @@ services:
       - ${STACK_DIR}/openbao/file:/openbao/file
       - ${STACK_DIR}/openbao/secrets:/openbao/secrets:ro
       - ${STACK_DIR}/openbao/snapshots:/openbao/snapshots
+    logging:
+      driver: local
+      options: { max-size: "10m", max-file: "3" }
     networks: [edge]
 
 networks:

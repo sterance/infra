@@ -40,6 +40,8 @@ Options
     --context DIR         Docker build context (default .)
     --build-target STAGE  Dockerfile stage to deploy (default: the last one)
     --data-dir PATH       Container path to persist across deploys, e.g. /app/data
+    --tmpfs "PATHS"       Space-separated container paths kept in RAM, e.g. /tmp (64 MB each; path:size=128m
+                          for another size). Saves writes to SD cards.
     --health-path PATH    HTTP path that must return 2xx before a deploy counts, e.g. /api/health
                           (recommended; without it only container state is checked)
     --health-timeout SECS Seconds to wait for the new container to be healthy (workflow default 90)
@@ -60,7 +62,7 @@ EOF
 
 REPO_ARG="" ; KIND="" ; TARGET="" ; SUBDOMAIN="" ; OUTPUT_DIR="" ; BUILD_CMD=""
 NODE_VERSION="" ; PORT="" ; DEV_ENV="" ; PROD_ENV="" ; USE_PR=0 ; DRY=0 ; YES=0 ; T_MODE=""
-DOCKERFILE="" ; CONTEXT="" ; BUILD_TARGET="" ; DATA_DIR="" ; GATE_ON_CI=0 ; UPDATES=0
+DOCKERFILE="" ; CONTEXT="" ; BUILD_TARGET="" ; DATA_DIR="" ; TMPFS="" ; GATE_ON_CI=0 ; UPDATES=0
 HEALTH_PATH="" ; HEALTH_TIMEOUT="" ; HEALTH_STABLE=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -76,6 +78,7 @@ while [[ $# -gt 0 ]]; do
     --context) CONTEXT="$2"; shift ;;
     --build-target) BUILD_TARGET="$2"; shift ;;
     --data-dir) DATA_DIR="$2"; shift ;;
+    --tmpfs) TMPFS="$2"; shift ;;
     --health-path) HEALTH_PATH="$2"; shift ;;
     --health-timeout) HEALTH_TIMEOUT="$2"; shift ;;
     --health-stable) HEALTH_STABLE="$2"; shift ;;
@@ -164,8 +167,8 @@ if [[ "$KIND" == backend ]]; then
   [[ -z "$HEALTH_STABLE"  || "$HEALTH_STABLE"  =~ ^[0-9]+$ ]] || die "--health-stable must be whole seconds"
   (( ${HEALTH_TIMEOUT:-90} > ${HEALTH_STABLE:-10} )) || die "--health-timeout must be longer than --health-stable"
 elif [[ "$KIND" == frontend ]]; then
-  [[ -z "$TARGET$PORT$DOCKERFILE$CONTEXT$BUILD_TARGET$DATA_DIR$HEALTH_PATH$HEALTH_TIMEOUT$HEALTH_STABLE" ]] \
-    || die "--target/--port/--dockerfile/--context/--build-target/--data-dir/--health-* are backend-only"
+  [[ -z "$TARGET$PORT$DOCKERFILE$CONTEXT$BUILD_TARGET$DATA_DIR$TMPFS$HEALTH_PATH$HEALTH_TIMEOUT$HEALTH_STABLE" ]] \
+    || die "--target/--port/--dockerfile/--context/--build-target/--data-dir/--tmpfs/--health-* are backend-only"
 fi
 [[ -z "$PROD_ENV" || -f "$PROD_ENV" ]] || die "Not a file: $PROD_ENV"
 [[ -z "$DEV_ENV"  || -f "$DEV_ENV"  ]] || die "Not a file: $DEV_ENV"
@@ -294,6 +297,7 @@ else
   [[ -n "$CONTEXT"    ]] && WITH+=("context: \"$CONTEXT\"")
   [[ -n "$BUILD_TARGET" ]] && WITH+=("build_target: \"$BUILD_TARGET\"")
   [[ -n "$DATA_DIR"   ]] && WITH+=("data_dir: \"$DATA_DIR\"")
+  [[ -n "$TMPFS"      ]] && WITH+=("tmpfs: \"$TMPFS\"")
   [[ -n "$SUBDOMAIN"  ]] && WITH+=("subdomain: \"$SUBDOMAIN\"")
   [[ -n "$HEALTH_PATH"    ]] && WITH+=("health_path: \"$HEALTH_PATH\"")
   [[ -n "$HEALTH_TIMEOUT" ]] && WITH+=("health_timeout: \"$HEALTH_TIMEOUT\"")

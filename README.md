@@ -170,6 +170,10 @@ repo variables, and commits `.github/workflows/deploy.yml` (or opens a PR).
   data directory**: if the new image changed the data (a database migration, say), the old image starts
   against the changed data. Infra can't undo that, so keep data changes backward compatible for one release,
   or take your own backup before migrating.
+- **Temp files in RAM**: `--tmpfs /tmp` mounts that container path as a 64 MB `tmpfs` (`/tmp:size=128m` for
+  another size; several paths separated by spaces), so temp files don't wear out an SD card.
+- **Logs**: every app and stack container logs with Docker's `local` driver, capped at 3 files of 10 MB;
+  `docker logs` works as usual.
 - **Health checks and rollback**: give every backend a cheap, unauthenticated health endpoint and pass
   `--health-path /api/health` (also `--health-timeout SECS`, default 90, and `--health-stable SECS`, default 10).
   See [Backend health checks](#backend-health-checks-and-rollback).

@@ -6,6 +6,9 @@ services:
     command: tunnel --config /etc/cloudflared/config.yml run
     restart: unless-stopped
     volumes: ["${STACK_DIR}/cloudflared:/etc/cloudflared:ro"]
+    logging:
+      driver: local
+      options: { max-size: "10m", max-file: "3" }
     networks: [edge]
     # lets the tunnel's ssh route reach the host's sshd
     extra_hosts: ["host.docker.internal:host-gateway"]

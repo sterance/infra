@@ -29,6 +29,8 @@ on:
       cache_mounts_key: { type: string, default: "" }
       image:     { type: string, default: "" }           # a pushed image to deploy instead of building one
       data_dir:   { type: string, default: "" }           # container path to persist, e.g. /app/data
+      tmpfs:      { type: string, default: "" }           # space-separated container paths kept in RAM, e.g. /tmp;
+                                                          # path[:options], default options size=64m
       subdomain:  { type: string, default: "" }           # default: <repo>-backend
       health_path:    { type: string, default: "" }   # e.g. /api/health, must return 2xx; "" = container-state checks only
       health_timeout: { type: string, default: "90" } # seconds to wait for the new container to become healthy
@@ -206,6 +208,10 @@ jobs:
               restart: unless-stopped
               env_file: app.env
               environment: { PORT: "$PORT" }
+              # Capped, so logs can't grow until they fill the disk (or wear out an SD card).
+              logging:
+                driver: local
+                options: { max-size: "10m", max-file: "3" }
               networks: [edge]
           networks:
             edge: { external: true }
@@ -214,6 +220,17 @@ jobs:
           if [ -n "$DATA_DIR" ]; then
             # persisted at <apps_dir>/<repo>/data on the server; survives redeploys
             sed -i "s#^    networks: \[edge\]#    volumes: [\"./data:$DATA_DIR\"]\n    networks: [edge]#" "$B/compose.yml"
+          fi
+          TMPFS=""
+          for t in ${{ inputs.tmpfs }}; do
+            # path[:options]; a bare path gets a size cap, since tmpfs is otherwise allowed half the RAM
+            [[ "$t" == /* ]] || { echo "::error::tmpfs entries must be absolute container paths, got '$t'"; exit 1; }
+            [[ "$t" == *:* ]] || t="$t:size=64m"
+            [[ "$t" =~ ^[A-Za-z0-9_./:=,-]+$ ]] || { echo "::error::unexpected characters in tmpfs entry '$t'"; exit 1; }
+            TMPFS="${TMPFS:+$TMPFS, }\"$t\""
+          done
+          if [ -n "$TMPFS" ]; then
+            sed -i "s#^    networks: \[edge\]#    tmpfs: [$TMPFS]\n    networks: [edge]#" "$B/compose.yml"
           fi
           if [ "$MODE" = tunnel ]; then
             printf 'http://%s {\n  reverse_proxy %s:%s\n}\n' "$HOST" "$REPO" "$PORT" > "$B/site.caddy"
